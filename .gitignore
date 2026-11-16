@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+.idea/
+.vscode/
+
+*.pt
+*.onnx
+*.engine
+
+runs/
+
+*.log
