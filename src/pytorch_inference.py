@@ -4,15 +4,16 @@ from ultralytics import YOLO
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-image_path = PROJECT_ROOT / "images" / "test_image_001.jpg"
+#image_path = PROJECT_ROOT / "images" / "test_image_001.jpg"
 model_path = PROJECT_ROOT / "src" / "yolo11n.pt"
 
 model = YOLO(str(model_path))
 
 results = model.predict(
-    source=str(image_path),
+    source=str(PROJECT_ROOT / "images"),
     device="cpu",
     imgsz=640,
+    rect=False,
     save=True
 )
 
