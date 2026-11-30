@@ -7,7 +7,7 @@ GPU-accelerated YOLO object detection on NVIDIA Jetson Orin Nano using Python, P
 
 ### Week 8 – Environment Setup & Model Preparation
 
-- [ ] Set up the NVIDIA Jetson Orin Nano development environment
+- [x] Set up the NVIDIA Jetson Orin Nano development environment
 - [x] Select a pretrained YOLO11n model
 - [x] Implement initial object detection inference in PyTorch
 - [x] Export the PyTorch model to ONNX
