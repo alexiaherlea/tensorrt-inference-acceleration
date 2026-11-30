@@ -1,59 +1,114 @@
 from pathlib import Path
 from time import perf_counter
 
+import cv2
 import numpy as np
-from ultralytics import YOLO
+import torch
+
+from preprocessing import preprocess
+from postprocessing import postprocess
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-model_path = PROJECT_ROOT / "src" / "yolo11n.pt"
-image_path = PROJECT_ROOT / "images" / "test_image_001.jpg"
+MODEL_PATH = PROJECT_ROOT / "src" / "yolo11n.torchscript"
+IMAGE_PATH = PROJECT_ROOT / "images" / "test_image_001.jpg"
 
-model = YOLO(str(model_path))
-
-WARMUP = 10
-ITERATIONS = 100
-
-settings = {
-    "source": str(image_path),
-    "device": "cpu",
-    "imgsz": 640,
-    "rect": False,
-    "verbose": False,
-    "save": False
-}
-
-print("Warming up...")
-
-for _ in range(WARMUP):
-    model.predict(**settings)
-
-print("Running benchmark...")
-
-latencies = []
-
-for _ in range(ITERATIONS):
-    start = perf_counter()
-
-    model.predict(**settings)
-
-    end = perf_counter()
-    latencies.append((end - start) * 1000)
+WARMUP_RUNS = 10
+BENCHMARK_RUNS = 100
 
 
+def synchronize(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize()
 
-average_latency = np.mean(latencies)
-median_latency = np.median(latencies)
-min_latency = np.min(latencies)
-max_latency = np.max(latencies)
 
-fps = 1000 / average_latency
+def main():
+    device = torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu"
+    )
 
-print("\n--- PyTorch Benchmark Results ---")
-print(f"Device: CPU")
-print(f"Iterations: {ITERATIONS}")
-print(f"Average latency: {average_latency:.2f} ms")
-print(f"Median latency: {median_latency:.2f} ms")
-print(f"Minimum latency: {min_latency:.2f} ms")
-print(f"Maximum latency: {max_latency:.2f} ms")
-print(f"FPS: {fps:.2f}")
+    model = torch.jit.load(
+        str(MODEL_PATH),
+        map_location=device
+    )
+    model.eval()
+
+    image = cv2.imread(str(IMAGE_PATH))
+    if image is None:
+        raise FileNotFoundError(IMAGE_PATH)
+
+    # Prepare the input for inference-only measurements
+    input_array, scale, padding = preprocess(image)
+    input_tensor = torch.from_numpy(input_array).to(device)
+
+    print(f"Device: {device}")
+    print(f"Warmup runs: {WARMUP_RUNS}")
+    print(f"Benchmark runs: {BENCHMARK_RUNS}")
+
+    # Warm up the model
+    with torch.inference_mode():
+        for _ in range(WARMUP_RUNS):
+            model(input_tensor)
+
+        synchronize(device)
+
+
+        # Measure inference and end-to-end in the same iteration
+        inference_times = []
+        total_times = []
+
+        for _ in range(BENCHMARK_RUNS):
+            synchronize(device)
+            total_start = perf_counter()
+
+            input_array, scale, padding = preprocess(image)
+            input_tensor = torch.from_numpy(input_array).to(device)
+
+            synchronize(device)
+            inference_start = perf_counter()
+
+            output = model(input_tensor)
+
+            synchronize(device)
+            inference_ms = (
+                perf_counter() - inference_start
+            ) * 1000
+
+            if isinstance(output, (tuple, list)):
+                output = output[0]
+
+            output_array = output.cpu().numpy()
+
+            postprocess(
+                output_array,
+                image.shape,
+                scale,
+                padding
+            )
+
+            total_ms = (perf_counter() - total_start) * 1000
+
+            inference_times.append(inference_ms)
+            total_times.append(total_ms)
+
+
+    print_results("Inference only", inference_times)
+    print_results("End-to-end", total_times)
+
+
+def print_results(name, times):
+    times = np.array(times)
+
+    mean_ms = np.mean(times)
+    median_ms = np.median(times)
+
+    print(f"\n{name}:")
+    print(f"  Mean latency: {mean_ms:.2f} ms")
+    print(f"  Median latency: {median_ms:.2f} ms")
+    print(f"  Min latency: {np.min(times):.2f} ms")
+    print(f"  Max latency: {np.max(times):.2f} ms")
+    print(f"  Estimated FPS: {1000 / mean_ms:.2f}")
+
+
+if __name__ == "__main__":
+    main()
