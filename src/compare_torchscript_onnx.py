@@ -83,45 +83,37 @@ def main():
     print("TorchScript detections:", len(torch_boxes))
     print("ONNX detections:", len(onnx_boxes))
 
+    # Build all same-class pairs, then match the highest IoUs first
+    candidates = []
+
+    for i, torch_box in enumerate(torch_boxes):
+        for j, onnx_box in enumerate(onnx_boxes):
+            if torch_classes[i] == onnx_classes[j]:
+                iou = calculate_iou(torch_box, onnx_box)
+                candidates.append((iou, i, j))
+
+    candidates.sort(key=lambda c: c[0], reverse=True)
+
     matched_ious = []
     confidence_differences = []
     coordinate_differences = []
 
+    used_torch = set()
     used_onnx = set()
 
-    for i, torch_box in enumerate(torch_boxes):
-        best_index = None
-        best_iou = -1.0
-
-        for j, onnx_box in enumerate(onnx_boxes):
-            if j in used_onnx:
-                continue
-
-            if torch_classes[i] != onnx_classes[j]:
-                continue
-
-            iou = calculate_iou(torch_box, onnx_box)
-
-            if iou > best_iou:
-                best_iou = iou
-                best_index = j
-
-        if best_index is None or best_iou < IOU_THRESHOLD:
+    for iou, i, j in candidates:
+        if i in used_torch or j in used_onnx:
             continue
 
-        used_onnx.add(best_index)
+        used_torch.add(i)
+        used_onnx.add(j)
 
-        matched_ious.append(best_iou)
+        matched_ious.append(iou)
         confidence_differences.append(
-            abs(
-                float(torch_scores[i])
-                - float(onnx_scores[best_index])
-            )
+            abs(float(torch_scores[i]) - float(onnx_scores[j]))
         )
         coordinate_differences.append(
-            np.max(
-                np.abs(torch_box - onnx_boxes[best_index])
-            )
+            np.max(np.abs(torch_boxes[i] - onnx_boxes[j]))
         )
 
     matched_count = len(matched_ious)
