@@ -1,0 +1,82 @@
+import tensorrt as trt
+import torch
+
+TORCH_DTYPES = {
+    trt.DataType.FLOAT: torch.float32,
+    trt.DataType.HALF: torch.float16,
+}
+
+
+class TensorRTModel:
+    #Loads a TensorRT engine once and reuses its GPU buffers.
+
+    def __init__(self, engine_path):
+        logger = trt.Logger(trt.Logger.WARNING)
+        runtime = trt.Runtime(logger)
+
+        with open(engine_path, "rb") as f:
+            self.engine = runtime.deserialize_cuda_engine(f.read())
+
+        if self.engine is None:
+            raise RuntimeError(f"Could not load TensorRT engine: {engine_path}")
+
+        self.context = self.engine.create_execution_context()
+
+        # Find the input and output tensors by their role, not their index
+        names = [
+            self.engine.get_tensor_name(i)
+            for i in range(self.engine.num_io_tensors)
+        ]
+        inputs = [
+            n for n in names
+            if self.engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT
+        ]
+        outputs = [
+            n for n in names
+            if self.engine.get_tensor_mode(n) == trt.TensorIOMode.OUTPUT
+        ]
+
+        if len(inputs) != 1 or len(outputs) != 1:
+            raise RuntimeError(
+                f"Expected 1 input and 1 output, got {inputs} and {outputs}"
+            )
+
+        self.input_name = inputs[0]
+        self.output_name = outputs[0]
+
+        # Allocate GPU memory once, reused for every image
+        self.input_gpu = self._allocate(self.input_name)
+        self.output_gpu = self._allocate(self.output_name)
+
+        self.context.set_tensor_address(
+            self.input_name, self.input_gpu.data_ptr()
+        )
+        self.context.set_tensor_address(
+            self.output_name, self.output_gpu.data_ptr()
+        )
+
+    def _allocate(self, name):
+        shape = tuple(self.context.get_tensor_shape(name))
+        dtype = TORCH_DTYPES[self.engine.get_tensor_dtype(name)]
+        return torch.empty(shape, dtype=dtype, device="cuda")
+
+    def set_input(self, input_array):
+        # CPU (NumPy) -> GPU copy, converting dtype if the engine needs it
+        self.input_gpu.copy_(torch.from_numpy(input_array))
+
+    def execute(self):
+        stream = torch.cuda.current_stream()
+
+        if not self.context.execute_async_v3(stream_handle=stream.cuda_stream):
+            raise RuntimeError("TensorRT inference failed")
+
+        stream.synchronize()
+
+    def get_output(self):
+        # GPU -> CPU copy, always returned as float32 for postprocessing
+        return self.output_gpu.float().cpu().numpy()
+
+    def infer(self, input_array):
+        self.set_input(input_array)
+        self.execute()
+        return self.get_output()
