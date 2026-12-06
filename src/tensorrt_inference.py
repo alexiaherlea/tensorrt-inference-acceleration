@@ -55,7 +55,7 @@ def run_tensorrt(engine_path, image_path):
     context.set_tensor_address(input_name, input_gpu.data_ptr())
     context.set_tensor_address(output_name, output_gpu.data_ptr())
 
-    stream = torch.cuda.current_stream()
+    stream = torch.cuda.Stream()
 
     # TensorRT inference on GPU
     success = context.execute_async_v3(

@@ -55,26 +55,29 @@ class TensorRTModel:
             self.output_name, self.output_gpu.data_ptr()
         )
 
+        # Dedicated CUDA stream (the default stream makes TensorRT add extra syncs)
+        self.stream = torch.cuda.Stream()
+
     def _allocate(self, name):
         shape = tuple(self.context.get_tensor_shape(name))
         dtype = TORCH_DTYPES[self.engine.get_tensor_dtype(name)]
         return torch.empty(shape, dtype=dtype, device="cuda")
 
     def set_input(self, input_array):
-        # CPU (NumPy) -> GPU copy, converting dtype if the engine needs it
-        self.input_gpu.copy_(torch.from_numpy(input_array))
+        # CPU (NumPy) -> GPU copy on our stream, converting dtype if needed
+        with torch.cuda.stream(self.stream):
+            self.input_gpu.copy_(torch.from_numpy(input_array))
 
     def execute(self):
-        stream = torch.cuda.current_stream()
-
-        if not self.context.execute_async_v3(stream_handle=stream.cuda_stream):
+        if not self.context.execute_async_v3(stream_handle=self.stream.cuda_stream):
             raise RuntimeError("TensorRT inference failed")
 
-        stream.synchronize()
+        self.stream.synchronize()
 
     def get_output(self):
-        # GPU -> CPU copy, always returned as float32 for postprocessing
-        return self.output_gpu.float().cpu().numpy()
+        # GPU -> CPU copy on the same stream, returned as float32
+        with torch.cuda.stream(self.stream):
+            return self.output_gpu.float().cpu().numpy()
 
     def infer(self, input_array):
         self.set_input(input_array)
