@@ -1,18 +1,18 @@
+import argparse
 from pathlib import Path
 from time import perf_counter
 
-import cupy as cp
 import cv2
 import numpy as np
-import onnxruntime as ort
+import torch
 
 from gpu_postprocessing import postprocess_gpu
 from postprocessing import postprocess
 from preprocessing import preprocess
+from trt_engine import TensorRTModel
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-ONNX_PATH = PROJECT_ROOT / "src" / "yolo11n.onnx"
 IMAGES_DIR = PROJECT_ROOT / "images"
 TIMING_IMAGE = IMAGES_DIR / "test_image_001.jpg"
 
@@ -24,11 +24,10 @@ MAX_BOX_DIFFERENCE = 0.01
 MAX_CONFIDENCE_DIFFERENCE = 1e-5
 
 
-def run_model(session, image):
-    # The model output is the input for postprocessing, so get it from ONNX Runtime
-    input_tensor, scale, padding = preprocess(image)
-    input_name = session.get_inputs()[0].name
-    output = session.run(None, {input_name: input_tensor})[0]
+def run_model(model, image):
+    # The model output is the input for postprocessing, so get it from the TensorRT engine
+    input_array, scale, padding = preprocess(image)
+    output = model.infer(input_array)
     return output, scale, padding
 
 
@@ -38,7 +37,7 @@ def sort_by_confidence(boxes, confidences, class_ids):
     return boxes[order], confidences[order], class_ids[order]
 
 
-def check_correctness(session):
+def check_correctness(model):
     image_paths = sorted(
         path for path in IMAGES_DIR.iterdir()
         if path.suffix.lower() in {".jpg", ".jpeg", ".png"}
@@ -52,7 +51,7 @@ def check_correctness(session):
         if image is None:
             raise FileNotFoundError(image_path)
 
-        output, scale, padding = run_model(session, image)
+        output, scale, padding = run_model(model, image)
 
         cpu_boxes, cpu_confidences, cpu_classes = sort_by_confidence(
             *postprocess(output, image.shape, scale, padding)
@@ -83,12 +82,12 @@ def check_correctness(session):
 
 
 def measure(function, output, image_shape, scale, padding, uses_gpu):
-    # Warm up (the first GPU calls are slower)
+    # Warm up
     for _ in range(WARMUP_RUNS):
         function(output, image_shape, scale, padding)
 
     if uses_gpu:
-        cp.cuda.Device().synchronize()
+        torch.cuda.synchronize()
 
     times = []
 
@@ -99,7 +98,7 @@ def measure(function, output, image_shape, scale, padding, uses_gpu):
 
         # Wait for the GPU to finish so the time measured is the real time
         if uses_gpu:
-            cp.cuda.Device().synchronize()
+            torch.cuda.synchronize()
 
         times.append((perf_counter() - start) * 1000)
 
@@ -107,21 +106,23 @@ def measure(function, output, image_shape, scale, padding, uses_gpu):
 
 
 def main():
-    session = ort.InferenceSession(
-        str(ONNX_PATH), providers=["CPUExecutionProvider"]
-    )
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--engine", required=True)
+    args = parser.parse_args()
 
-    check_correctness(session)
+    model = TensorRTModel(args.engine)
+
+    check_correctness(model)
 
     image = cv2.imread(str(TIMING_IMAGE))
     if image is None:
         raise FileNotFoundError(TIMING_IMAGE)
 
-    output, scale, padding = run_model(session, image)
+    output, scale, padding = run_model(model, image)
 
-    # ONNX Runtime gives the output in CPU memory, but TensorRT will give it in GPU memory.
+    # infer() returns the output in CPU memory, but in the real pipeline it stays in GPU memory.
     # Move it to the GPU once, before timing, so the time measured is only the postprocessing.
-    output_gpu = cp.asarray(output)
+    output_gpu = torch.from_numpy(output).to("cuda")
 
     cpu_times = measure(postprocess, output, image.shape, scale, padding, uses_gpu=False)
     gpu_times = measure(postprocess_gpu, output_gpu, image.shape, scale, padding, uses_gpu=True)

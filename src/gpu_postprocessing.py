@@ -1,16 +1,52 @@
-import cupy as cp
+import ctypes
+from pathlib import Path
+
 import numpy as np
+import torch
 
 # Same job and same results as postprocess() in postprocessing.py, but on the GPU.
+# The CUDA kernels are in cuda/postprocessing.cu.
+# cuda/build.sh compiles them into this library file, which Python loads with ctypes.
+LIBRARY_PATH = Path(__file__).resolve().parent.parent / "cuda" / "build" / "libpostprocessing.so"
 
-def postprocess_gpu(output, original_shape, scale, padding,conf_threshold=0.25, iou_threshold=0.7):
-    # 'output' can be a NumPy array, a CuPy array or a PyTorch tensor on the GPU.
-    # A GPU tensor (like the TensorRT output) is used directly, without copying.
+if not LIBRARY_PATH.exists():
+    raise FileNotFoundError(f"{LIBRARY_PATH} not found, build the kernels first: bash cuda/build.sh")
 
-    # YOLO output: (1, 84, 8400) -> (8400, 84)
-    predictions = cp.asarray(output, dtype=cp.float32)[0].T
+library = ctypes.CDLL(str(LIBRARY_PATH))
 
-    boxes, confidences, class_ids = filter_detections(predictions, conf_threshold)
+# Tell Python the types of the arguments, in the same order as in the .cu file.
+# c_void_p is a GPU memory address (or the stream), c_int a whole number, c_float a decimal number.
+library.launch_decode.argtypes = [
+    ctypes.c_void_p,  # output: model output on the GPU
+    ctypes.c_int,     # num_candidates (8400)
+    ctypes.c_int,     # num_classes (80)
+    ctypes.c_float,   # conf_threshold
+    ctypes.c_void_p,  # boxes
+    ctypes.c_void_p,  # confidences
+    ctypes.c_void_p,  # class_ids
+    ctypes.c_void_p,  # count
+    ctypes.c_void_p,  # stream
+]
+library.launch_decode.restype = ctypes.c_int
+
+library.launch_overlap.argtypes = [
+    ctypes.c_void_p,  # boxes
+    ctypes.c_void_p,  # class_ids
+    ctypes.c_int,     # num_boxes
+    ctypes.c_float,   # iou_threshold
+    ctypes.c_void_p,  # table
+    ctypes.c_void_p,  # stream
+]
+library.launch_overlap.restype = ctypes.c_int
+
+
+def postprocess_gpu(output, original_shape, scale, padding, conf_threshold=0.25, iou_threshold=0.7):
+    # 'output' can be a PyTorch tensor on the GPU (like the TensorRT output) or a NumPy array.
+    # A GPU tensor is used directly, without copying it to the CPU.
+    # The kernels work with float32, so an FP16 output is converted first (on the GPU).
+    output = torch.as_tensor(output, device="cuda").float().contiguous()
+
+    boxes, confidences, class_ids = filter_detections(output, conf_threshold)
 
     keep = non_max_suppression(boxes, class_ids, iou_threshold)
 
@@ -18,36 +54,49 @@ def postprocess_gpu(output, original_shape, scale, padding,conf_threshold=0.25, 
 
     # Only the final few detections are copied back to the CPU
     return (
-        cp.asnumpy(boxes),
-        cp.asnumpy(confidences[keep]),
-        cp.asnumpy(class_ids[keep]),
+        boxes.cpu().numpy(),
+        confidences[keep].cpu().numpy(),
+        class_ids[keep].cpu().numpy(),
     )
 
 
-def filter_detections(predictions, conf_threshold):
-    # GPU: handles all 8400 candidate boxes at once
+def filter_detections(output, conf_threshold):
+    # GPU: decode_kernel handles all 8400 candidate boxes at once
 
-    scores = predictions[:, 4:]
+    # YOLO output: (1, 84, 8400) -> 4 box numbers + 80 classes, 8400 candidates
+    num_classes = output.shape[1] - 4
+    num_candidates = output.shape[2]
 
-    class_ids = cp.argmax(scores, axis=1)
-    confidences = cp.max(scores, axis=1)
+    # Room for the worst case where every candidate is kept
+    boxes = torch.empty((num_candidates, 4), dtype=torch.float32, device="cuda")
+    confidences = torch.empty(num_candidates, dtype=torch.float32, device="cuda")
+    class_ids = torch.empty(num_candidates, dtype=torch.int32, device="cuda")
+    count = torch.empty(1, dtype=torch.int32, device="cuda")
 
-    # Confidence filtering: from 8400 candidates down to a few dozen
-    keep = confidences >= conf_threshold
+    error = library.launch_decode(
+        output.data_ptr(),
+        num_candidates,
+        num_classes,
+        conf_threshold,
+        boxes.data_ptr(),
+        confidences.data_ptr(),
+        class_ids.data_ptr(),
+        count.data_ptr(),
+        torch.cuda.current_stream().cuda_stream,
+    )
 
-    centers = predictions[keep, :4]
-    confidences = confidences[keep]
-    class_ids = class_ids[keep]
+    if error != 0:
+        raise RuntimeError(f"decode kernel failed with CUDA error {error}")
 
-    # xywh (center) -> xyxy (corners)
-    boxes = cp.empty_like(centers)
-    boxes[:, 0] = centers[:, 0] - centers[:, 2] / 2
-    boxes[:, 1] = centers[:, 1] - centers[:, 3] / 2
-    boxes[:, 2] = centers[:, 0] + centers[:, 2] / 2
-    boxes[:, 3] = centers[:, 1] + centers[:, 3] / 2
+    # How many boxes passed the confidence filter (one number copied to the CPU)
+    num_kept = int(count.item())
 
-    # Most confident first, which is the order NMS needs
-    order = cp.argsort(-confidences)
+    boxes = boxes[:num_kept]
+    confidences = confidences[:num_kept]
+    class_ids = class_ids[:num_kept]
+
+    # The kernel writes the boxes in random order, but NMS needs the most confident first
+    order = torch.argsort(confidences, descending=True)
 
     return boxes[order], confidences[order], class_ids[order]
 
@@ -59,37 +108,31 @@ def non_max_suppression(boxes, class_ids, iou_threshold, max_detections=300):
     overlap_table = compute_overlap_table(boxes, class_ids, iou_threshold)
 
     # CPU: the final keep/drop pass is sequential by nature, so only the small yes/no table is copied over for it
-    keep = select_boxes(cp.asnumpy(overlap_table))
+    keep = select_boxes(overlap_table.cpu().numpy().astype(bool))
 
-    return cp.asarray(keep[:max_detections])
+    return torch.from_numpy(keep[:max_detections]).to("cuda")
 
 
 def compute_overlap_table(boxes, class_ids, iou_threshold):
-    # GPU: overlap_table[i, j] is True when box i would remove box j,
+    # GPU: overlap_kernel fills table[i, j] with 1 when box i would remove box j,
     # i.e. both have the same class and they overlap more than iou_threshold
 
-    x1 = boxes[:, 0]
-    y1 = boxes[:, 1]
-    x2 = boxes[:, 2]
-    y2 = boxes[:, 3]
+    num_boxes = len(boxes)
+    table = torch.empty((num_boxes, num_boxes), dtype=torch.uint8, device="cuda")
 
-    # [:, None] and [None, :] turn each list into a column and a row,
-    # so the result is a table with one value for every pair of boxes
-    left = cp.maximum(x1[:, None], x1[None, :])
-    top = cp.maximum(y1[:, None], y1[None, :])
-    right = cp.minimum(x2[:, None], x2[None, :])
-    bottom = cp.minimum(y2[:, None], y2[None, :])
+    error = library.launch_overlap(
+        boxes.data_ptr(),
+        class_ids.data_ptr(),
+        num_boxes,
+        iou_threshold,
+        table.data_ptr(),
+        torch.cuda.current_stream().cuda_stream,
+    )
 
-    intersection = cp.maximum(0, right - left) * cp.maximum(0, bottom - top)
+    if error != 0:
+        raise RuntimeError(f"overlap kernel failed with CUDA error {error}")
 
-    areas = (x2 - x1) * (y2 - y1)
-    union = areas[:, None] + areas[None, :] - intersection
-
-    iou = intersection / cp.maximum(union, 1e-6)
-
-    same_class = class_ids[:, None] == class_ids[None, :]
-
-    return (iou > iou_threshold) & same_class
+    return table
 
 
 def select_boxes(overlap_table):
@@ -116,7 +159,7 @@ def restore_boxes(boxes, original_shape, scale, padding):
     boxes /= scale
 
     height, width = original_shape[:2]
-    boxes[:, [0, 2]] = cp.clip(boxes[:, [0, 2]], 0, width)
-    boxes[:, [1, 3]] = cp.clip(boxes[:, [1, 3]], 0, height)
+    boxes[:, [0, 2]] = boxes[:, [0, 2]].clamp(0, width)
+    boxes[:, [1, 3]] = boxes[:, [1, 3]].clamp(0, height)
 
     return boxes
