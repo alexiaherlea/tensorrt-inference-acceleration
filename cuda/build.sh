@@ -11,5 +11,6 @@ cd "$(dirname "$0")"
 mkdir -p build
 
 nvcc -O3 -arch=sm_87 -shared -Xcompiler -fPIC -o build/libpreprocessing.so preprocessing.cu
+nvcc -O3 -arch=sm_87 -shared -Xcompiler -fPIC -o build/libpostprocessing.so postprocessing.cu
 
 echo "Done: kernels built in cuda/build/"
