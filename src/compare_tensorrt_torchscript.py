@@ -5,7 +5,6 @@ import cv2
 import numpy as np
 import torch
 
-from compare_torchscript_onnx import calculate_iou
 from preprocessing import preprocess
 from postprocessing import postprocess
 from trt_engine import TensorRTModel
@@ -20,6 +19,21 @@ MATCH_IOU = 0.5
 # Strict thresholds for an image to pass
 IOU_THRESHOLD = 0.95
 CONFIDENCE_THRESHOLD = 0.01
+
+
+def calculate_iou(box1, box2):
+    x1 = max(box1[0], box2[0])
+    y1 = max(box1[1], box2[1])
+    x2 = min(box1[2], box2[2])
+    y2 = min(box1[3], box2[3])
+
+    intersection = max(0, x2 - x1) * max(0, y2 - y1)
+
+    area1 = max(0, box1[2] - box1[0]) * max(0, box1[3] - box1[1])
+    area2 = max(0, box2[2] - box2[0]) * max(0, box2[3] - box2[1])
+
+    union = area1 + area2 - intersection
+    return intersection / union if union > 0 else 0.0
 
 
 def match_detections(ref_boxes, ref_scores, ref_classes,

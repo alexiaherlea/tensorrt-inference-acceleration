@@ -1,9 +1,9 @@
 from pathlib import Path
 from time import perf_counter
 
-import cupy as cp
 import cv2
 import numpy as np
+import torch
 
 from gpu_preprocessing import preprocess_gpu
 from preprocessing import preprocess
@@ -39,7 +39,7 @@ def check_correctness():
         gpu_tensor, gpu_scale, gpu_padding = preprocess_gpu(image)
 
         # Bring the GPU result back to the CPU so both can be compared
-        gpu_tensor = cp.asnumpy(gpu_tensor)
+        gpu_tensor = gpu_tensor.cpu().numpy()
 
         max_difference = np.max(np.abs(cpu_tensor - gpu_tensor))
 
@@ -63,12 +63,12 @@ def check_correctness():
 
 
 def measure(function, image, uses_gpu):
-    # Warm up (the first GPU call also compiles the CUDA kernel)
+    # Warm up (the first GPU calls are slower)
     for _ in range(WARMUP_RUNS):
         function(image)
 
     if uses_gpu:
-        cp.cuda.Device().synchronize()
+        torch.cuda.synchronize()
 
     times = []
 
@@ -79,7 +79,7 @@ def measure(function, image, uses_gpu):
 
         # GPU work runs in the background; wait for it to finish so the time measured is the real time
         if uses_gpu:
-            cp.cuda.Device().synchronize()
+            torch.cuda.synchronize()
 
         times.append((perf_counter() - start) * 1000)
 
