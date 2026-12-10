@@ -1,4 +1,3 @@
-import cupy as cp
 import tensorrt as trt
 import torch
 
@@ -69,18 +68,17 @@ class TensorRTModel:
         with torch.cuda.stream(self.stream):
             self.input_gpu.copy_(torch.from_numpy(input_array))
 
-    def set_input_gpu(self, input_gpu_array):
-        # Same as set_input(), but for an array that is already on the GPU
-        # (like the CuPy array from preprocess_gpu), so the copy is GPU -> GPU
+    def set_input_gpu(self, input_gpu_tensor):
+        # Same as set_input(), but for a tensor that is already on the GPU
+        # (like the one from preprocess_gpu), so the copy is GPU -> GPU
 
-        # CuPy and our stream work independently, so first wait
-        # for the preprocessing kernel to finish writing the array
-        cp.cuda.get_current_stream().synchronize()
+        # preprocess_gpu runs on PyTorch's main stream, so make our stream wait for it;
+        # otherwise TensorRT could read the input before the kernel has finished writing it
+        self.stream.wait_stream(torch.cuda.current_stream())
 
-        # torch.as_tensor only wraps the CuPy array (no copy);
-        # copy_ then converts float32 -> float16 too if the engine is FP16
+        # copy_ also converts float32 -> float16 if the engine is FP16
         with torch.cuda.stream(self.stream):
-            self.input_gpu.copy_(torch.as_tensor(input_gpu_array, device="cuda"))
+            self.input_gpu.copy_(input_gpu_tensor)
 
     def execute(self):
         if not self.context.execute_async_v3(stream_handle=self.stream.cuda_stream):
