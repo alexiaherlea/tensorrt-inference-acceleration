@@ -5,6 +5,7 @@ import numpy as np
 import onnxruntime as ort
 import torch
 
+from matching import is_passed, match_detections
 from preprocessing import preprocess
 from postprocessing import postprocess
 
@@ -13,24 +14,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TORCHSCRIPT_PATH = PROJECT_ROOT / "src" / "yolo11n.torchscript"
 ONNX_PATH = PROJECT_ROOT / "src" / "yolo11n.onnx"
 IMAGE_PATH = PROJECT_ROOT / "images" / "test_image_001.jpg"
-
-IOU_THRESHOLD = 0.95
-CONFIDENCE_THRESHOLD = 0.01
-
-
-def calculate_iou(box1, box2):
-    x1 = max(box1[0], box2[0])
-    y1 = max(box1[1], box2[1])
-    x2 = min(box1[2], box2[2])
-    y2 = min(box1[3], box2[3])
-
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-
-    area1 = max(0, box1[2] - box1[0]) * max(0, box1[3] - box1[1])
-    area2 = max(0, box2[2] - box2[0]) * max(0, box2[3] - box2[1])
-
-    union = area1 + area2 - intersection
-    return intersection / union if union > 0 else 0.0
 
 
 def main():
@@ -83,38 +66,10 @@ def main():
     print("TorchScript detections:", len(torch_boxes))
     print("ONNX detections:", len(onnx_boxes))
 
-    # Build all same-class pairs, then match the highest IoUs first
-    candidates = []
-
-    for i, torch_box in enumerate(torch_boxes):
-        for j, onnx_box in enumerate(onnx_boxes):
-            if torch_classes[i] == onnx_classes[j]:
-                iou = calculate_iou(torch_box, onnx_box)
-                candidates.append((iou, i, j))
-
-    candidates.sort(key=lambda c: c[0], reverse=True)
-
-    matched_ious = []
-    confidence_differences = []
-    coordinate_differences = []
-
-    used_torch = set()
-    used_onnx = set()
-
-    for iou, i, j in candidates:
-        if i in used_torch or j in used_onnx:
-            continue
-
-        used_torch.add(i)
-        used_onnx.add(j)
-
-        matched_ious.append(iou)
-        confidence_differences.append(
-            abs(float(torch_scores[i]) - float(onnx_scores[j]))
-        )
-        coordinate_differences.append(
-            np.max(np.abs(torch_boxes[i] - onnx_boxes[j]))
-        )
+    matched_ious, confidence_differences, coordinate_differences = match_detections(
+        torch_boxes, torch_scores, torch_classes,
+        onnx_boxes, onnx_scores, onnx_classes
+    )
 
     matched_count = len(matched_ious)
 
@@ -135,11 +90,8 @@ def main():
         f"{np.max(coordinate_differences):.4f} pixels"
     )
 
-    passed = (
-        len(torch_boxes) == len(onnx_boxes)
-        and matched_count == len(torch_boxes)
-        and min(matched_ious) >= IOU_THRESHOLD
-        and max(confidence_differences) <= CONFIDENCE_THRESHOLD
+    passed = is_passed(
+        len(torch_boxes), len(onnx_boxes), matched_ious, confidence_differences
     )
 
     if passed:

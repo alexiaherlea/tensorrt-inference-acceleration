@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 import torch
 
+from matching import is_passed, match_detections
 from preprocessing import preprocess
 from postprocessing import postprocess
 from trt_engine import TensorRTModel
@@ -12,66 +13,6 @@ from trt_engine import TensorRTModel
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TORCHSCRIPT = PROJECT_ROOT / "src" / "yolo11n.torchscript"
 DEFAULT_IMAGES = PROJECT_ROOT / "images"
-
-# Two boxes count as the same object above this IoU
-MATCH_IOU = 0.5
-
-# Strict thresholds for an image to pass
-IOU_THRESHOLD = 0.95
-CONFIDENCE_THRESHOLD = 0.01
-
-
-def calculate_iou(box1, box2):
-    x1 = max(box1[0], box2[0])
-    y1 = max(box1[1], box2[1])
-    x2 = min(box1[2], box2[2])
-    y2 = min(box1[3], box2[3])
-
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-
-    area1 = max(0, box1[2] - box1[0]) * max(0, box1[3] - box1[1])
-    area2 = max(0, box2[2] - box2[0]) * max(0, box2[3] - box2[1])
-
-    union = area1 + area2 - intersection
-    return intersection / union if union > 0 else 0.0
-
-
-def match_detections(ref_boxes, ref_scores, ref_classes,
-                     test_boxes, test_scores, test_classes):
-    # Build all same-class pairs, then match the highest IoUs first
-    candidates = []
-
-    for i, ref_box in enumerate(ref_boxes):
-        for j, test_box in enumerate(test_boxes):
-            if ref_classes[i] == test_classes[j]:
-                iou = calculate_iou(ref_box, test_box)
-                if iou >= MATCH_IOU:
-                    candidates.append((iou, i, j))
-
-    candidates.sort(key=lambda c: c[0], reverse=True)
-
-    used_ref = set()
-    used_test = set()
-    ious = []
-    confidence_diffs = []
-    coordinate_diffs = []
-
-    for iou, i, j in candidates:
-        if i in used_ref or j in used_test:
-            continue
-
-        used_ref.add(i)
-        used_test.add(j)
-
-        ious.append(iou)
-        confidence_diffs.append(
-            abs(float(ref_scores[i]) - float(test_scores[j]))
-        )
-        coordinate_diffs.append(
-            np.max(np.abs(ref_boxes[i] - test_boxes[j]))
-        )
-
-    return ious, confidence_diffs, coordinate_diffs
 
 
 def main():
@@ -138,13 +79,7 @@ def main():
         trt_count = len(test[0])
         matched = len(ious)
 
-        passed = (
-            ref_count == trt_count
-            and matched == ref_count
-            and (min(ious) >= IOU_THRESHOLD if ious else True)
-            and (max(confidence_diffs) <= CONFIDENCE_THRESHOLD
-                 if ious else True)
-        )
+        passed = is_passed(ref_count, trt_count, ious, confidence_diffs)
 
         if passed:
             passed_count += 1

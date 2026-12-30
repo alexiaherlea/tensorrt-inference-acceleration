@@ -7,9 +7,9 @@ import numpy as np
 import torch
 
 from benchmark_pytorch import print_results
-from compare_tensorrt_torchscript import match_detections
 from gpu_postprocessing import postprocess_gpu
 from gpu_preprocessing import preprocess_gpu
+from matching import match_detections
 from postprocessing import postprocess
 from preprocessing import preprocess
 from trt_engine import TensorRTModel

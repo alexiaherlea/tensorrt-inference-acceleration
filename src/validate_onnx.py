@@ -1,148 +1,88 @@
 from pathlib import Path
-from collections import Counter
 
+import cv2
 import numpy as np
+import onnxruntime as ort
 from ultralytics import YOLO
+
+from matching import is_passed, match_detections
+from postprocessing import postprocess
+from preprocessing import preprocess
+
+# Compares the original PyTorch model, run by Ultralytics, with the exported ONNX model,
+# run with this project's own preprocessing and postprocessing.
+# If they match, both the export and the custom code are correct.
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
-
-images_dir = PROJECT_ROOT / "images"
-
-image_paths = sorted(
-    path for path in images_dir.iterdir()
-    if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-    and path.is_file()
-)
-
-pytorch_model = YOLO(str(SRC_DIR / "yolo11n.pt"))
-onnx_model = YOLO(str(SRC_DIR / "yolo11n.onnx"), task="detect")
+IMAGES_DIR = PROJECT_ROOT / "images"
 
 
-settings = {
-    "imgsz": 640,
-    "conf": 0.25,
-    "iou": 0.7,
-    "device": "cpu",
-    "verbose": False,
-    "rect": False
-}
+def run_pytorch(model, image):
+    result = model.predict(
+        source=image, imgsz=640, conf=0.25, iou=0.7,
+        rect=False, device="cpu", verbose=False
+    )[0]
+
+    return (
+        result.boxes.xyxy.cpu().numpy(),
+        result.boxes.conf.cpu().numpy(),
+        result.boxes.cls.cpu().numpy().astype(int),
+    )
 
 
-def calculate_iou(box1, box2):
-
-    x1 = max(box1[0], box2[0])
-    y1 = max(box1[1], box2[1])
-    x2 = min(box1[2], box2[2])
-    y2 = min(box1[3], box2[3])
-
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-
-    area1 = max(0, box1[2] - box1[0]) * max(0, box1[3] - box1[1])
-    area2 = max(0, box2[2] - box2[0]) * max(0, box2[3] - box2[1])
-
-    union = area1 + area2 - intersection
-
-    return intersection / union if union > 0 else 0.0
+def run_onnx(session, image):
+    input_array, scale, padding = preprocess(image)
+    input_name = session.get_inputs()[0].name
+    output = session.run(None, {input_name: input_array})[0]
+    return postprocess(output, image.shape, scale, padding)
 
 
-def validate_image(image_path):
+def main():
+    image_paths = sorted(
+        path for path in IMAGES_DIR.iterdir()
+        if path.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    )
 
-    settings["source"] = str(image_path)
+    pytorch_model = YOLO(str(SRC_DIR / "yolo11n.pt"))
+    onnx_session = ort.InferenceSession(
+        str(SRC_DIR / "yolo11n.onnx"), providers=["CPUExecutionProvider"]
+    )
 
-    pt_result = pytorch_model.predict(**settings)[0]
-    onnx_result = onnx_model.predict(**settings)[0]
+    passed_count = 0
 
-    pt_boxes = pt_result.boxes.data.cpu().numpy()
-    onnx_boxes = onnx_result.boxes.data.cpu().numpy()
+    for image_path in image_paths:
+        image = cv2.imread(str(image_path))
+        if image is None:
+            raise FileNotFoundError(image_path)
 
-    if len(pt_boxes) == 0 and len(onnx_boxes) == 0:
-        print("No detections in either model.")
-        print("Preliminary validation: PASSED")
-        return True
+        pytorch_result = run_pytorch(pytorch_model, image)
+        onnx_result = run_onnx(onnx_session, image)
 
-    print("PyTorch detections:", len(pt_boxes))
-    print("ONNX detections:", len(onnx_boxes))
-
-
-    pt_classes = Counter(pt_boxes[:, 5].astype(int))
-    onnx_classes = Counter(onnx_boxes[:, 5].astype(int))
-
-    print("\nClass distributions match:", pt_classes == onnx_classes)
-
-
-    candidates = []
-
-    for i, pt in enumerate(pt_boxes):
-        for j, onnx in enumerate(onnx_boxes):
-            if int(pt[5]) == int(onnx[5]):
-                iou = calculate_iou(pt[:4], onnx[:4])
-                candidates.append((iou, i, j))
-
-
-    candidates.sort(reverse=True)
-
-    matched_pt = set()
-    matched_onnx = set()
-    ious = []
-    confidence_diffs = []
-    coordinate_diffs = []
-
-    for iou, i, j in candidates:
-        if i in matched_pt or j in matched_onnx:
-            continue
-
-        matched_pt.add(i)
-        matched_onnx.add(j)
-
-        ious.append(iou)
-        confidence_diffs.append(
-            abs(float(pt_boxes[i, 4]) - float(onnx_boxes[j, 4]))
-        )
-        coordinate_diffs.append(
-            np.max(np.abs(pt_boxes[i, :4] - onnx_boxes[j, :4]))
+        ious, confidence_diffs, coordinate_diffs = match_detections(
+            *pytorch_result, *onnx_result
         )
 
-    print("\nMatched detections:", len(ious))
-    print("Unmatched PyTorch:", len(pt_boxes) - len(matched_pt))
-    print("Unmatched ONNX:", len(onnx_boxes) - len(matched_onnx))
+        pytorch_count = len(pytorch_result[0])
+        onnx_count = len(onnx_result[0])
+        passed = is_passed(pytorch_count, onnx_count, ious, confidence_diffs)
 
-    if ious:
-        print("Mean IoU:", round(float(np.mean(ious)), 6))
-        print("Minimum IoU:", round(float(np.min(ious)), 6))
-        print("Maximum confidence difference:",
-              round(float(np.max(confidence_diffs)), 6))
-        print("Maximum coordinate difference (pixels):",
-              round(float(np.max(coordinate_diffs)), 4))
+        if passed:
+            passed_count += 1
 
-
-        passed = (
-            len(matched_pt) == len(pt_boxes)
-            and len(matched_onnx) == len(onnx_boxes)
-            and min(ious) >= 0.95
-            and max(confidence_diffs) <= 0.01
+        print(
+            f"\n{image_path.name}: PyTorch {pytorch_count} vs ONNX {onnx_count} detections, "
+            f"matched {len(ious)} {'PASSED' if passed else 'FAILED'}"
         )
 
-        print("\nPreliminary validation:",
-              "PASSED" if passed else "NOT PASSED")
+        if ious:
+            print(f"  Mean IoU: {np.mean(ious):.6f}")
+            print(f"  Min IoU: {np.min(ious):.6f}")
+            print(f"  Max confidence difference: {np.max(confidence_diffs):.6f}")
+            print(f"  Max coordinate difference: {np.max(coordinate_diffs):.4f} pixels")
 
-        return passed
-
-    else:
-        print("\nNo matching detections found.")
-        return False
+    print(f"\nImages passed: {passed_count}/{len(image_paths)}")
 
 
-passed_count = 0
-
-for image_path in image_paths:
-    print(f"\n{'=' * 40}")
-    print(f"Image: {image_path.name}")
-
-    if validate_image(image_path):
-        passed_count += 1
-
-print(f"\n{'=' * 40}")
-print(f"Images tested: {len(image_paths)}")
-print(f"Images passed: {passed_count}")
-print(f"Images failed: {len(image_paths) - passed_count}")
+if __name__ == "__main__":
+    main()
