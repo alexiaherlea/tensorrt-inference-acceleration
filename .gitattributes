@@ -1,0 +1,2 @@
+# Shell scripts need Linux line endings, otherwise they fail on the Jetson
+*.sh text eol=lf
