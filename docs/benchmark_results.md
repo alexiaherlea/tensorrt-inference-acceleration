@@ -53,13 +53,26 @@
 
 ## 4. Jetson Orin Nano - Final Benchmark
 
-| Metric | PyTorch FP32 | TensorRT FP32 | TensorRT FP16 |
+The two "+ CUDA" columns also use the CUDA kernels for preprocessing and postprocessing. The other columns do these steps on the CPU.
+
+| Metric | PyTorch FP32 | TensorRT FP32 | TensorRT FP16 | TensorRT FP32 + CUDA | TensorRT FP16 + CUDA |
+|---|---:|---:|---:|---:|---:|
+| Inference latency (ms) | TBD | TBD | TBD | - | - |
+| Inference speedup | 1.00x | TBD | TBD | - | - |
+| End-to-end latency (ms) | TBD | TBD | TBD | TBD | TBD |
+| End-to-end FPS | TBD | TBD | TBD | TBD | TBD |
+| End-to-end speedup | 1.00x | TBD | TBD | TBD | TBD |
+| GPU memory (MB) | TBD | TBD | TBD | - | - |
+| Accuracy (mAP50-95) | TBD | TBD | TBD | TBD | TBD |
+
+## 5. Jetson Orin Nano - CPU vs CUDA Processing
+
+| Step | CPU (ms) | CUDA (ms) | Speedup |
 |---|---:|---:|---:|
-| Inference latency (ms) | TBD | TBD | TBD |
-| End-to-end latency (ms) | TBD | TBD | TBD |
-| FPS | TBD | TBD | TBD |
-| GPU memory (MB) | TBD | TBD | TBD |
-| Speedup | 1.00x | TBD | TBD |
-| Detection accuracy (mAP) | TBD | TBD | TBD |
+| Preprocessing | TBD | TBD | TBD |
+| Postprocessing (FP32) | TBD | TBD | TBD |
+| Postprocessing (FP16) | TBD | TBD | TBD |
+| Full pipeline (FP32) | TBD | TBD | TBD |
+| Full pipeline (FP16) | TBD | TBD | TBD |
 
 **Note:** Laptop measurements are preliminary. Final performance comparisons will use the same Jetson hardware and benchmarking methodology.
