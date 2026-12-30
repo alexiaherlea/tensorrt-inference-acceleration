@@ -5,7 +5,7 @@ from time import perf_counter
 import cv2
 import torch
 
-from benchmark_pytorch import print_results
+from benchmark_pytorch import get_free_memory, print_memory, print_results
 from preprocessing import preprocess
 from postprocessing import postprocess
 from trt_engine import TensorRTModel
@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--runs", type=int, default=100)
     args = parser.parse_args()
+
+    free_before = get_free_memory()
 
     model = TensorRTModel(args.engine)
 
@@ -65,10 +67,13 @@ def main():
         inference_times.append(inference_ms)
         total_times.append(total_ms)
 
+    free_after = get_free_memory()
+
     print(f"Detections (last run): {len(boxes)}")
 
     print_results("Inference only", inference_times)
     print_results("End-to-end", total_times)
+    print_memory(free_before, free_after)
 
 
 if __name__ == "__main__":

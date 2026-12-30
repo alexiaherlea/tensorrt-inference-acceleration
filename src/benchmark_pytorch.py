@@ -27,6 +27,8 @@ def main():
         "cuda" if torch.cuda.is_available() else "cpu"
     )
 
+    free_before = get_free_memory()
+
     model = torch.jit.load(
         str(MODEL_PATH),
         map_location=device
@@ -91,9 +93,29 @@ def main():
             inference_times.append(inference_ms)
             total_times.append(total_ms)
 
+    free_after = get_free_memory()
 
     print_results("Inference only", inference_times)
     print_results("End-to-end", total_times)
+    print_memory(free_before, free_after)
+
+
+def get_free_memory():
+    # Free GPU memory in MB. This counts everything on the GPU, including TensorRT,
+    # while PyTorch's own memory counter only sees PyTorch.
+    if not torch.cuda.is_available():
+        return None
+
+    free_bytes, _ = torch.cuda.mem_get_info()
+    return free_bytes / 1024 ** 2
+
+
+def print_memory(free_before, free_after):
+    # Memory used = how much less is free after loading and running the model
+    if free_before is None:
+        print("\nGPU memory: not measured (no GPU)")
+    else:
+        print(f"\nGPU memory used: {free_before - free_after:.0f} MB")
 
 
 def print_results(name, times):
